@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1.28
+# syntax=docker/dockerfile:1.29
 
 ARG BUILDPLATFORM
 
 # Build the operator manager
-FROM --platform=$BUILDPLATFORM golang:1.27.3 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4 AS build
 
 ARG TARGETOS
 ARG TARGETARCH
