@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/jogotcha/backrest-volsync-operator/compare/v0.3.2...v0.3.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* prevent duplicate snapshot tasks and reconcile VolSync bindings independently ([#145](https://github.com/jogotcha/backrest-volsync-operator/issues/145)) ([8222096](https://github.com/jogotcha/backrest-volsync-operator/commit/82220963c3082526b9c736e44bbe3830de22718e))
+
 ## [0.3.2](https://github.com/jogotcha/backrest-volsync-operator/compare/v0.3.1...v0.3.2) (2026-12-12)
 
 
