@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	connectrpc.com/connect v1.21.1
+	connectrpc.com/connect/v2 v2.2.0
 	github.com/garethgeorge/backrest v1.15.1
 	github.com/go-logr/logr v1.4.4
 	go.uber.org/zap v1.28.0
