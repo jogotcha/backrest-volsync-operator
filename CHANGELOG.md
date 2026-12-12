@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.3.2](https://github.com/jogotcha/backrest-volsync-operator/compare/v0.3.1...v0.3.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **deps:** address remaining gRPC package vulnerability ([1b1623c](https://github.com/jogotcha/backrest-volsync-operator/commit/1b1623c6d1ce138b4187e4ea79b72d9cc66b8454))
+* **deps:** merge dependency updates and patch gRPC vulnerability ([1c15dcb](https://github.com/jogotcha/backrest-volsync-operator/commit/1c15dcb679cd1f2fe3e79f3c2ea486ae90b5a25c))
+* **deps:** patch gRPC vulnerability and align Go build toolchain ([72c323e](https://github.com/jogotcha/backrest-volsync-operator/commit/72c323ed7e6a855f0de62e506a0e90cfdcd8cae7))
+* **deps:** patch x/net vulnerabilities ([d0e2a07](https://github.com/jogotcha/backrest-volsync-operator/commit/d0e2a07d3e6a682c4dc3e325f7d776be0655dceb))
+* **deps:** patch x/net vulnerabilities and tidy modules ([f6dce2e](https://github.com/jogotcha/backrest-volsync-operator/commit/f6dce2e77ef522ccf3bcbbfc654bee1afb3b2767))
+* **deps:** update k8s.io/utils digest to 0fdc4ec ([5a2ba9e](https://github.com/jogotcha/backrest-volsync-operator/commit/5a2ba9ec4266bcbcea277c4eba997e8cb5c53c1c))
+* **deps:** update k8s.io/utils digest to ca04ba5 ([53fad63](https://github.com/jogotcha/backrest-volsync-operator/commit/53fad6302bc8d68b2f81269b635f07c9090b652e))
+* **deps:** update kubernetes monorepo to v0.37.1 ([87d2d2f](https://github.com/jogotcha/backrest-volsync-operator/commit/87d2d2f4e8d7fdf6a1bf77148fd2cedee5c4f3fa))
+* **deps:** update kubernetes monorepo to v0.37.2 ([991eb3c](https://github.com/jogotcha/backrest-volsync-operator/commit/991eb3c422279c2707d1c9cfcf5150132fd46444))
+* **deps:** update kubernetes monorepo to v0.37.3 ([302d1fd](https://github.com/jogotcha/backrest-volsync-operator/commit/302d1fd5e29f90ce8ce3966fd4573c5880b54343))
+* **deps:** update kubernetes monorepo to v0.37.4 ([3d231c9](https://github.com/jogotcha/backrest-volsync-operator/commit/3d231c970bef28a1cd1d859dee24f551e9c32ea3))
+* **deps:** update module connectrpc.com/connect to v1.21.0 ([#111](https://github.com/jogotcha/backrest-volsync-operator/issues/111)) ([da2b491](https://github.com/jogotcha/backrest-volsync-operator/commit/da2b49127e6f5b698a962535ccdc4308187ddaef))
+* **deps:** update module connectrpc.com/connect to v1.21.1 ([fd30746](https://github.com/jogotcha/backrest-volsync-operator/commit/fd3074698d998f5dc24c79e9a7e21d5e2cb9769b))
+* **deps:** update module github.com/garethgeorge/backrest to v1.15.1 ([031a821](https://github.com/jogotcha/backrest-volsync-operator/commit/031a821740ef5c8c5965f33ecc7150959b30a952))
+* **deps:** update module sigs.k8s.io/controller-runtime to v0.25.2 ([8b5e4c8](https://github.com/jogotcha/backrest-volsync-operator/commit/8b5e4c878f623112abd41cf6412e162dca690ec0))
+* **deps:** update module sigs.k8s.io/controller-runtime to v0.25.3 ([d90e68a](https://github.com/jogotcha/backrest-volsync-operator/commit/d90e68a7674eec586592bcd405392c17c48a4df1))
+
 ## [0.3.1](https://github.com/jogotcha/backrest-volsync-operator/compare/v0.3.0...v0.3.1) (2026-08-31)
 
 
