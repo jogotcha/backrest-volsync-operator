@@ -17,11 +17,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 const (
@@ -39,46 +42,28 @@ type VolSyncAutoBindingReconciler struct {
 	OperatorConfig types.NamespacedName
 }
 
-func (r *VolSyncAutoBindingReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+// VolSyncRequest keeps sources and destinations with the same name distinct in the queue.
+type VolSyncRequest struct {
+	types.NamespacedName
+	Kind string
+}
+
+func (r *VolSyncAutoBindingReconciler) Reconcile(ctx context.Context, req VolSyncRequest) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
-
-	logger.Info("VolSyncAutoBindingReconciler triggered", "namespace", req.Namespace, "name", req.Name)
-
 	cfg, err := LoadOperatorConfig(ctx, r.Client, r.OperatorConfig)
 	if err != nil {
-		logger.Error(err, "Failed to load operator config")
 		return ctrl.Result{}, err
 	}
-	if cfg.Paused {
-		logger.Info("Operator is paused, skipping")
-		return ctrl.Result{}, nil
-	}
-	if cfg.BindingPolicy == BindingPolicyDisabled {
-		logger.Info("Binding policy is disabled, skipping")
+	kind := req.Kind
+	if cfg.Paused || cfg.BindingPolicy == BindingPolicyDisabled || !cfg.IsVolSyncKindAllowed(kind) || cfg.DefaultBackrestURL == "" {
 		return ctrl.Result{}, nil
 	}
 
-	vsObj, kind, err := r.getVolSyncObjectEither(ctx, req.NamespacedName)
-	if err != nil {
-		logger.Error(err, "Failed to get VolSync object")
+	vsObj := newVolSyncObject(kind)
+	if err := r.Get(ctx, req.NamespacedName, vsObj); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-
-	logger.Info("Found VolSync object", "kind", kind, "name", vsObj.GetName())
-
-	if !cfg.IsVolSyncKindAllowed(kind) {
-		logger.Info("Auto-binding not enabled for this kind; skipping", "kind", kind, "name", vsObj.GetName())
-		return ctrl.Result{}, nil
-	}
-
-	allowed := isAutoBindingAllowed(cfg.BindingPolicy, vsObj)
-	if !allowed {
-		logger.Info("Auto-binding not allowed for this object", "kind", kind, "name", vsObj.GetName())
-		return ctrl.Result{}, nil
-	}
-
-	if strings.TrimSpace(cfg.DefaultBackrestURL) == "" {
-		logger.Info("Auto-binding enabled but defaultBackrest.url is empty; skipping", "volsyncKind", kind, "volsyncName", vsObj.GetName())
+	if !vsObj.GetDeletionTimestamp().IsZero() || !isAutoBindingAllowed(cfg.BindingPolicy, vsObj) {
 		return ctrl.Result{}, nil
 	}
 
@@ -106,6 +91,13 @@ func (r *VolSyncAutoBindingReconciler) Reconcile(ctx context.Context, req ctrl.R
 		},
 	}
 
+	// Match the binding CRD defaults even when the config omits defaultRepo.
+	if desired.Spec.Repo.AutoUnlock == nil {
+		desired.Spec.Repo.AutoUnlock = ptr.To(false)
+	}
+	if desired.Spec.Repo.TriggerTasksOnSnapshot == nil {
+		desired.Spec.Repo.TriggerTasksOnSnapshot = ptr.To(false)
+	}
 	setOwnerReference(&desired, vsObj, kind)
 
 	var existing v1alpha1.BackrestVolSyncBinding
@@ -130,46 +122,34 @@ func (r *VolSyncAutoBindingReconciler) Reconcile(ctx context.Context, req ctrl.R
 		return ctrl.Result{}, nil
 	}
 
-	// Patch only if spec/metadata drifted.
-	original := existing.DeepCopy()
-	mutated := existing.DeepCopy()
-	changed := false
-
-	if !reflect.DeepEqual(mutated.Spec, desired.Spec) {
-		mutated.Spec = desired.Spec
-		changed = true
-	}
-	if mutated.Labels == nil {
-		mutated.Labels = map[string]string{}
-		changed = true
-	}
-	if mutated.Labels[labelManaged] != "true" {
-		mutated.Labels[labelManaged] = "true"
-		changed = true
-	}
-	if mutated.Annotations == nil {
-		mutated.Annotations = map[string]string{}
-		changed = true
-	}
-	if mutated.Annotations[annotationManagedBy] != desired.Annotations[annotationManagedBy] {
-		mutated.Annotations[annotationManagedBy] = desired.Annotations[annotationManagedBy]
-		changed = true
-	}
-	if mutated.Annotations[annotationVolSyncRef] != desired.Annotations[annotationVolSyncRef] {
-		mutated.Annotations[annotationVolSyncRef] = desired.Annotations[annotationVolSyncRef]
-		changed = true
-	}
-	if !reflect.DeepEqual(mutated.OwnerReferences, desired.OwnerReferences) {
-		mutated.OwnerReferences = desired.OwnerReferences
-		changed = true
-	}
-
-	if !changed {
+	// Normalization can map different names (e.g. db.prod and db-prod) to one
+	// binding. Never transfer it between owners on successive watch events.
+	if owner := metav1.GetControllerOf(&existing); owner != nil &&
+		(owner.Kind != kind || owner.Name != vsObj.GetName() || owner.APIVersion != volsync.Group+"/"+volsync.Version) {
+		logger.Info("Binding name already belongs to another object", "binding", bindingName, "owner", owner.Name, "requested", vsObj.GetName())
+		if r.Recorder != nil {
+			r.Recorder.Eventf(vsObj, nil, corev1.EventTypeWarning, "BindingNameConflict", "CreateBinding", "Binding %s already has a different owner. Use a manual binding.", bindingName)
+		}
 		return ctrl.Result{}, nil
 	}
 
-	patch := client.MergeFrom(original)
-	if err := r.Patch(ctx, mutated, patch); err != nil {
+	if reflect.DeepEqual(existing.Spec, desired.Spec) &&
+		reflect.DeepEqual(existing.OwnerReferences, desired.OwnerReferences) &&
+		existing.Annotations[annotationManagedBy] == desired.Annotations[annotationManagedBy] &&
+		existing.Annotations[annotationVolSyncRef] == desired.Annotations[annotationVolSyncRef] {
+		return ctrl.Result{}, nil
+	}
+
+	mutated := existing.DeepCopy()
+	mutated.Spec = desired.Spec
+	mutated.OwnerReferences = desired.OwnerReferences
+	if mutated.Annotations == nil {
+		mutated.Annotations = map[string]string{}
+	}
+	for key, value := range desired.Annotations {
+		mutated.Annotations[key] = value
+	}
+	if err := r.Patch(ctx, mutated, client.MergeFrom(&existing)); err != nil {
 		return ctrl.Result{}, err
 	}
 	if r.Recorder != nil {
@@ -179,96 +159,75 @@ func (r *VolSyncAutoBindingReconciler) Reconcile(ctx context.Context, req ctrl.R
 	return ctrl.Result{}, nil
 }
 
-func (r *VolSyncAutoBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	rs := &unstructured.Unstructured{}
-	rs.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: "ReplicationSource"})
-	rd := &unstructured.Unstructured{}
-	rd.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: "ReplicationDestination"})
+func newVolSyncObject(kind string) *unstructured.Unstructured {
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: kind})
+	return obj
+}
 
-	return ctrl.NewControllerManagedBy(mgr).
+func (r *VolSyncAutoBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	enqueue := handler.TypedEnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []VolSyncRequest {
+		return []VolSyncRequest{{NamespacedName: client.ObjectKeyFromObject(obj), Kind: obj.GetObjectKind().GroupVersionKind().Kind}}
+	})
+	// Snapshot status changes are handled by the binding controller.
+	filter := builder.WithPredicates(predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
+		return e.ObjectOld.GetUID() != e.ObjectNew.GetUID() ||
+			e.ObjectOld.GetGeneration() != e.ObjectNew.GetGeneration() ||
+			e.ObjectOld.GetAnnotations()[annotationAutoBinding] != e.ObjectNew.GetAnnotations()[annotationAutoBinding]
+	}})
+	return builder.TypedControllerManagedBy[VolSyncRequest](mgr).
 		Named("volsync-autobinding").
-		Watches(rs, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}}}
-		})).
-		Watches(rd, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}}}
-		})).
-		Watches(&v1alpha1.BackrestVolSyncOperatorConfig{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-			if r.OperatorConfig.Name == "" || r.OperatorConfig.Namespace == "" {
-				return nil
-			}
-			if obj.GetNamespace() != r.OperatorConfig.Namespace || obj.GetName() != r.OperatorConfig.Name {
-				return nil
-			}
-			cfg, ok := obj.(*v1alpha1.BackrestVolSyncOperatorConfig)
-			if !ok {
-				return nil
-			}
-			if cfg.Spec.Paused {
-				return nil
-			}
-			policy := strings.TrimSpace(cfg.Spec.BindingGeneration.Policy)
-			if policy == "" || BindingGenerationPolicy(policy) == BindingPolicyDisabled {
-				return nil
-			}
-			allowRS := true
-			allowRD := true
-			if len(cfg.Spec.BindingGeneration.Kinds) > 0 {
-				allowRS = false
-				allowRD = false
-				for _, k := range cfg.Spec.BindingGeneration.Kinds {
-					switch strings.TrimSpace(k) {
-					case "ReplicationSource":
-						allowRS = true
-					case "ReplicationDestination":
-						allowRD = true
-					}
-				}
-			}
-			if !allowRS && !allowRD {
-				return nil
-			}
-			reqs := make([]reconcile.Request, 0)
-			if allowRS {
-				// Enqueue all ReplicationSources cluster-wide.
-				var rsList unstructured.UnstructuredList
-				rsList.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: "ReplicationSourceList"})
-				if err := r.List(ctx, &rsList); err == nil {
-					for i := range rsList.Items {
-						reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: rsList.Items[i].GetNamespace(), Name: rsList.Items[i].GetName()}})
-					}
-				}
-			}
-			if allowRD {
-				// Enqueue all ReplicationDestinations cluster-wide.
-				var rdList unstructured.UnstructuredList
-				rdList.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: "ReplicationDestinationList"})
-				if err := r.List(ctx, &rdList); err == nil {
-					for i := range rdList.Items {
-						reqs = append(reqs, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: rdList.Items[i].GetNamespace(), Name: rdList.Items[i].GetName()}})
-					}
-				}
-			}
-			return reqs
-		})).
+		Watches(newVolSyncObject("ReplicationSource"), enqueue, filter).
+		Watches(newVolSyncObject("ReplicationDestination"), enqueue, filter).
+		Watches(&v1alpha1.BackrestVolSyncBinding{}, handler.TypedEnqueueRequestsFromMapFunc(requestsForManagedBinding),
+			builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Watches(&v1alpha1.BackrestVolSyncOperatorConfig{}, handler.TypedEnqueueRequestsFromMapFunc(r.requestsForConfig)).
 		Complete(r)
 }
 
-func (r *VolSyncAutoBindingReconciler) getVolSyncObjectEither(ctx context.Context, nn types.NamespacedName) (*unstructured.Unstructured, string, error) {
-	rs := &unstructured.Unstructured{}
-	rs.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: "ReplicationSource"})
-	if err := r.Get(ctx, nn, rs); err == nil {
-		return rs, "ReplicationSource", nil
-	} else if !apierrors.IsNotFound(err) {
-		return nil, "", err
+// Repair managed binding drift or deletion without relying on VolSync status updates.
+func requestsForManagedBinding(_ context.Context, obj client.Object) []VolSyncRequest {
+	if obj.GetLabels()[labelManaged] != "true" {
+		return nil
 	}
+	owner := metav1.GetControllerOf(obj)
+	if owner == nil || owner.APIVersion != volsync.Group+"/"+volsync.Version ||
+		(owner.Kind != "ReplicationSource" && owner.Kind != "ReplicationDestination") {
+		return nil
+	}
+	return []VolSyncRequest{{
+		NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: owner.Name},
+		Kind:           owner.Kind,
+	}}
+}
 
-	rd := &unstructured.Unstructured{}
-	rd.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: "ReplicationDestination"})
-	if err := r.Get(ctx, nn, rd); err != nil {
-		return nil, "", err
+func (r *VolSyncAutoBindingReconciler) requestsForConfig(ctx context.Context, obj client.Object) []VolSyncRequest {
+	if client.ObjectKeyFromObject(obj) != r.OperatorConfig {
+		return nil
 	}
-	return rd, "ReplicationDestination", nil
+	cfg, err := operatorConfigSnapshot(obj.(*v1alpha1.BackrestVolSyncOperatorConfig))
+	if err != nil || cfg.Paused || cfg.BindingPolicy == BindingPolicyDisabled || cfg.DefaultBackrestURL == "" {
+		return nil
+	}
+	var requests []VolSyncRequest
+	for _, kind := range []string{"ReplicationSource", "ReplicationDestination"} {
+		if !cfg.IsVolSyncKindAllowed(kind) {
+			continue
+		}
+		var list unstructured.UnstructuredList
+		list.SetGroupVersionKind(schema.GroupVersionKind{Group: volsync.Group, Version: volsync.Version, Kind: kind + "List"})
+		if err := r.List(ctx, &list); err != nil {
+			log.FromContext(ctx).Error(err, "Failed to list VolSync objects", "kind", kind)
+			continue
+		}
+		for i := range list.Items {
+			item := &list.Items[i]
+			if isAutoBindingAllowed(cfg.BindingPolicy, item) {
+				requests = append(requests, VolSyncRequest{NamespacedName: client.ObjectKeyFromObject(item), Kind: kind})
+			}
+		}
+	}
+	return requests
 }
 
 func isAutoBindingAllowed(policy BindingGenerationPolicy, vsObj *unstructured.Unstructured) bool {
@@ -327,16 +286,14 @@ func dns1123Safe(s string) string {
 }
 
 func setOwnerReference(binding *v1alpha1.BackrestVolSyncBinding, vsObj *unstructured.Unstructured, kind string) {
-	controller := true
-	block := true
+	// Garbage collection needs no blocking owner reference or VolSync finalizer permissions.
 	binding.OwnerReferences = []metav1.OwnerReference{
 		{
-			APIVersion:         volsync.Group + "/" + volsync.Version,
-			Kind:               kind,
-			Name:               vsObj.GetName(),
-			UID:                vsObj.GetUID(),
-			Controller:         &controller,
-			BlockOwnerDeletion: &block,
+			APIVersion: volsync.Group + "/" + volsync.Version,
+			Kind:       kind,
+			Name:       vsObj.GetName(),
+			UID:        vsObj.GetUID(),
+			Controller: ptr.To(true),
 		},
 	}
 }

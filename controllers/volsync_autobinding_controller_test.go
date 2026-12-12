@@ -13,7 +13,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -97,7 +96,7 @@ func TestVolSyncAutoBindingReconcile_CreatesBinding(t *testing.T) {
 		OperatorConfig: types.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name},
 	}
 
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "workload", Name: "demo"}})
+	_, err := r.Reconcile(ctx, VolSyncRequest{Kind: "ReplicationSource", NamespacedName: types.NamespacedName{Namespace: "workload", Name: "demo"}})
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -127,6 +126,82 @@ func TestVolSyncAutoBindingReconcile_CreatesBinding(t *testing.T) {
 	or := binding.OwnerReferences[0]
 	if or.APIVersion != volsync.Group+"/"+volsync.Version || or.Kind != "ReplicationSource" || or.Name != "demo" {
 		t.Fatalf("unexpected ownerref: %#v", or)
+	}
+}
+
+func TestVolSyncAutoBindingSameName(t *testing.T) {
+	ctx := t.Context()
+	cfg := &v1alpha1.BackrestVolSyncOperatorConfig{}
+	cfg.Namespace, cfg.Name = "operator", "config"
+	cfg.Spec.BindingGeneration.Policy = string(BindingPolicyAll)
+	cfg.Spec.DefaultBackrest.URL = "http://backrest.invalid"
+	rs, rd := newVolSyncObject("ReplicationSource"), newVolSyncObject("ReplicationDestination")
+	for _, obj := range []*unstructured.Unstructured{rs, rd} {
+		obj.SetNamespace("workload")
+		obj.SetName("demo")
+		obj.SetUID(types.UID(obj.GetKind()))
+	}
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg, rs, rd).Build()
+	r := &VolSyncAutoBindingReconciler{Client: c, OperatorConfig: client.ObjectKeyFromObject(cfg)}
+	requests := r.requestsForConfig(ctx, cfg)
+	if len(requests) != 2 || requests[0] == requests[1] {
+		t.Fatalf("expected two distinct requests, got %+v", requests)
+	}
+	for _, req := range requests {
+		if _, err := r.Reconcile(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, obj := range []*unstructured.Unstructured{rs, rd} {
+		var got v1alpha1.BackrestVolSyncBinding
+		key := client.ObjectKey{Namespace: obj.GetNamespace(), Name: desiredBindingName(obj.GetKind(), obj.GetName())}
+		if err := c.Get(ctx, key, &got); err != nil {
+			t.Fatal(err)
+		}
+		owner := metav1.GetControllerOf(&got)
+		if got.Spec.Source.Kind != obj.GetKind() || owner == nil || owner.UID != obj.GetUID() {
+			t.Fatalf("wrong binding for %s: %+v", key, got)
+		}
+		repair := requestsForManagedBinding(ctx, &got)
+		if len(repair) != 1 || repair[0].NamespacedName != client.ObjectKeyFromObject(obj) || repair[0].Kind != obj.GetKind() {
+			t.Fatalf("unexpected owner request: %+v", repair)
+		}
+		if owner.BlockOwnerDeletion != nil && *owner.BlockOwnerDeletion {
+			t.Fatal("auto-binding must work with read-only VolSync permissions")
+		}
+	}
+	cfg.Spec.BindingGeneration.Kinds = []string{"ReplicationDestination"}
+	if reqs := r.requestsForConfig(ctx, cfg); len(reqs) != 1 || reqs[0].Kind != "ReplicationDestination" {
+		t.Fatalf("unexpected filtered requests: %+v", reqs)
+	}
+}
+
+func TestVolSyncAutoBindingNameCollisionPreservesOwner(t *testing.T) {
+	ctx := t.Context()
+	cfg := &v1alpha1.BackrestVolSyncOperatorConfig{}
+	cfg.Namespace, cfg.Name = "operator", "config"
+	cfg.Spec.BindingGeneration.Policy = string(BindingPolicyAll)
+	cfg.Spec.DefaultBackrest.URL = "http://backrest.invalid"
+	c := fake.NewClientBuilder().WithScheme(testScheme(t)).WithObjects(cfg).Build()
+	r := &VolSyncAutoBindingReconciler{Client: c, OperatorConfig: client.ObjectKeyFromObject(cfg)}
+	for _, name := range []string{"db.prod", "db-prod"} {
+		obj := newVolSyncObject("ReplicationSource")
+		obj.SetNamespace("workload")
+		obj.SetName(name)
+		obj.SetUID(types.UID(name))
+		if err := c.Create(ctx, obj); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Reconcile(ctx, VolSyncRequest{Kind: obj.GetKind(), NamespacedName: client.ObjectKeyFromObject(obj)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got v1alpha1.BackrestVolSyncBinding
+	if err := c.Get(ctx, client.ObjectKey{Namespace: "workload", Name: "bvsb-rs-db-prod"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if owner := metav1.GetControllerOf(&got); owner == nil || owner.Name != "db.prod" || got.Spec.Source.Name != "db.prod" {
+		t.Fatalf("binding was reassigned: %+v", got)
 	}
 }
 
@@ -161,7 +236,7 @@ func TestVolSyncAutoBindingReconcile_DoesNotTouchUserBinding(t *testing.T) {
 		OperatorConfig: types.NamespacedName{Namespace: cfg.Namespace, Name: cfg.Name},
 	}
 
-	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "workload", Name: "demo"}})
+	_, err := r.Reconcile(ctx, VolSyncRequest{Kind: "ReplicationSource", NamespacedName: types.NamespacedName{Namespace: "workload", Name: "demo"}})
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}

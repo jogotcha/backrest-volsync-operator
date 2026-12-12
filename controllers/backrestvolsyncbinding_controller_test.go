@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
@@ -24,6 +25,8 @@ import (
 type fakeBackrestRepoClient struct {
 	mu                sync.Mutex
 	addRepoCalls      int
+	addRepoErr        error
+	autoInitialize    []bool
 	taskCalls         []v1.DoRepoTaskRequest_Task
 	failTaskErrs      map[v1.DoRepoTaskRequest_Task]error
 	firstTaskStarted  chan struct{}
@@ -31,10 +34,14 @@ type fakeBackrestRepoClient struct {
 	firstTaskSignaled bool
 }
 
-func (f *fakeBackrestRepoClient) AddRepo(_ context.Context, _ *v1.Repo) (*v1.Config, error) {
+func (f *fakeBackrestRepoClient) AddRepo(_ context.Context, repo *v1.Repo) (*v1.Config, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.addRepoCalls++
+	f.autoInitialize = append(f.autoInitialize, repo.AutoInitialize)
+	if f.addRepoErr != nil {
+		return nil, f.addRepoErr
+	}
 	return &v1.Config{}, nil
 }
 
@@ -351,10 +358,12 @@ func TestBackrestVolSyncBindingReconcile_TriggersSnapshotTasksWithDedupe(t *test
 		Build()
 
 	br := &fakeBackrestRepoClient{}
+	clientCreations := 0
 	r := &BackrestVolSyncBindingReconciler{
 		Client: c,
 		Scheme: scheme,
 		BackrestClientFactory: func(_ string, _ backrest.Auth) backrestRepoClient {
+			clientCreations++
 			return br
 		},
 	}
@@ -388,6 +397,10 @@ func TestBackrestVolSyncBindingReconcile_TriggersSnapshotTasksWithDedupe(t *test
 	}
 	if len(br.taskCalls) != 2 {
 		t.Fatalf("expected no additional task calls, got %d", len(br.taskCalls))
+	}
+
+	if clientCreations != 1 {
+		t.Fatalf("unchanged snapshot should reuse status without creating a client, got %d creations", clientCreations)
 	}
 
 	var vsUpdated unstructured.Unstructured
@@ -812,9 +825,16 @@ func TestBackrestVolSyncBindingReconcile_DoesNotReenqueueIndexWhenOnlyStatsFails
 		},
 	}
 
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: b.Namespace, Name: b.Name}}); err != nil {
-		t.Fatalf("reconcile #1: %v", err)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)}
+	assertStatsRetry := func() {
+		t.Helper()
+		_, err := r.Reconcile(ctx, req)
+		var retry *sanitizedReconcileError
+		if !errors.As(err, &retry) || strings.Contains(err.Error(), "stats down") {
+			t.Fatalf("expected sanitized error for rate-limited retry, got %v", err)
+		}
 	}
+	assertStatsRetry()
 
 	var got v1alpha1.BackrestVolSyncBinding
 	if err := c.Get(ctx, types.NamespacedName{Namespace: b.Namespace, Name: b.Name}, &got); err != nil {
@@ -827,8 +847,13 @@ func TestBackrestVolSyncBindingReconcile_DoesNotReenqueueIndexWhenOnlyStatsFails
 		t.Fatalf("expected LastSnapshotMarker unset while stats fails")
 	}
 
-	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: b.Namespace, Name: b.Name}}); err != nil {
-		t.Fatalf("reconcile #2: %v", err)
+	rv := got.ResourceVersion
+	assertStatsRetry()
+	if err := c.Get(ctx, req.NamespacedName, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.ResourceVersion != rv || got.Status.LastRepoTaskErrorHash == "" || !isReady(&got) {
+		t.Fatal("repeated task failure should preserve ready status and error hash without a write")
 	}
 	if len(br.taskCalls) != 3 {
 		t.Fatalf("expected 3 task calls total, got %d", len(br.taskCalls))
@@ -847,8 +872,79 @@ func TestBackrestVolSyncBindingReconcile_DoesNotReenqueueIndexWhenOnlyStatsFails
 	if err := c.Get(ctx, types.NamespacedName{Namespace: b.Namespace, Name: b.Name}, &got); err != nil {
 		t.Fatalf("get after reconcile #3: %v", err)
 	}
+	if got.Status.LastRepoTaskErrorHash != "" || br.addRepoCalls != 1 {
+		t.Fatal("successful retry should clear the task error without reapplying the repository")
+	}
 	if got.Status.LastSnapshotMarker == "" {
 		t.Fatalf("expected LastSnapshotMarker set after stats succeeds")
+	}
+}
+
+func TestBindingRegistrationRecovery(t *testing.T) {
+	ctx := t.Context()
+	b := &v1alpha1.BackrestVolSyncBinding{}
+	b.Namespace, b.Name = "workload", "binding"
+	b.Spec.Backrest.URL = "http://backrest.invalid"
+	b.Spec.Source = v1alpha1.VolSyncSourceRef{Kind: "ReplicationSource", Name: "demo"}
+	b.Spec.Repo.AutoInitialize = new(true)
+	vs := newVolSyncObject(b.Spec.Source.Kind)
+	vs.SetNamespace(b.Namespace)
+	vs.SetName(b.Spec.Source.Name)
+	if err := unstructured.SetNestedField(vs.Object, "repo", "spec", "restic", "repository"); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(bindingTestScheme(t)).
+		WithStatusSubresource(b).WithObjects(b, vs).Build()
+	br := &fakeBackrestRepoClient{addRepoErr: errors.New("validation error: repo is already initialized")}
+	r := &BackrestVolSyncBindingReconciler{
+		Client:                c,
+		BackrestClientFactory: func(string, backrest.Auth) backrestRepoClient { return br },
+	}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(b)}
+	reconcile := func(wantReason string, wantErr bool) v1alpha1.BackrestVolSyncBinding {
+		t.Helper()
+		_, err := r.Reconcile(ctx, req)
+		if (err != nil) != wantErr {
+			t.Fatalf("want error %t, got %v", wantErr, err)
+		}
+		var got v1alpha1.BackrestVolSyncBinding
+		if err := c.Get(ctx, req.NamespacedName, &got); err != nil {
+			t.Fatal(err)
+		}
+		if getReadyReason(&got) != wantReason {
+			t.Fatalf("want %s, got %+v", wantReason, got.Status)
+		}
+		return got
+	}
+	missing := reconcile("RepositorySecretNotFound", true)
+	if missing.Status.ResolvedRepositorySecret != "repo" {
+		t.Fatal("missing Secret should already be indexed")
+	}
+	if got := reconcile("RepositorySecretNotFound", true); got.ResourceVersion != missing.ResourceVersion {
+		t.Fatal("unchanged failure caused a status write")
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: b.Namespace, Name: "repo"},
+		Data: map[string][]byte{"RESTIC_REPOSITORY": []byte("s3://bucket"), "RESTIC_PASSWORD": []byte("pass")}}
+	if err := c.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	failed := reconcile("BackrestAddRepoFailed", true)
+	if failed.Status.LastAppliedInputHash != "" || isReady(&failed) || len(br.autoInitialize) != 2 || !br.autoInitialize[0] || br.autoInitialize[1] {
+		t.Fatalf("failed registration incorrectly handled: %+v, attempts %v", failed.Status, br.autoInitialize)
+	}
+	br.addRepoErr = nil
+	ready := reconcile("Applied", false)
+	if !isReady(&ready) || ready.Status.LastErrorHash != "" || ready.Status.LastAppliedInputHash == "" {
+		t.Fatalf("unexpected recovered status: %+v", ready.Status)
+	}
+	ready.Generation++
+	ready.Spec.Repo.TriggerTasksOnSnapshot = new(true)
+	if err := c.Update(ctx, &ready); err != nil {
+		t.Fatal(err)
+	}
+	updated := reconcile("Applied", false)
+	if updated.Status.ObservedGeneration != ready.Generation || updated.Status.Conditions[0].ObservedGeneration != ready.Generation || br.addRepoCalls != 3 {
+		t.Fatal("task-only change must advance observed generation without reapplying the repository")
 	}
 }
 

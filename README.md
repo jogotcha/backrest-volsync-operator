@@ -12,10 +12,10 @@ Kubernetes operator that connects [VolSync](https://volsync.readthedocs.io/) [re
 - Watches `BackrestVolSyncBinding` resources and ensures the referenced [VolSync](https://volsync.readthedocs.io/) repository is registered/configured in [Backrest](https://github.com/garethgeorge/backrest).
 - Optionally auto-creates managed bindings for VolSync objects when enabled via `BackrestVolSyncOperatorConfig`.
 
-## What it does not
+## Limitations
 
-- Remove repositories from Backrest.
-- Backrest authentication is untested.
+- The operator leaves repositories in Backrest when a binding is deleted.
+- Authentication headers are tested against a local Connect handler. Compatibility with a live Backrest authentication setup remains unverified.
 
 ## Custom Resources
 
@@ -48,7 +48,9 @@ To enqueue Backrest repo tasks after new ReplicationSource snapshots, set:
 
 - `spec.repo.triggerTasksOnSnapshot: true`
 
-When enabled, the operator queues `INDEX_SNAPSHOTS` then `STATS` once per new observed completion marker.
+When enabled, the operator queues `INDEX_SNAPSHOTS` then `STATS` for each new completion marker it observes. If Backrest rejects a task, the controller retries with exponential backoff. Once the binding records a successful indexing request, the controller retries only `STATS` for that snapshot.
+
+The `Ready` condition tracks repository registration. Check `status.lastRepoTaskErrorHash` and the binding events for task failures. A restart or failed status write between enqueueing a task and recording it can cause a duplicate request.
 
 ```sh
 kubectl apply -f charts/backrest-volsync-operator/examples/backrestvolsyncbinding.yaml
@@ -59,6 +61,12 @@ kubectl apply -f charts/backrest-volsync-operator/examples/backrestvolsyncbindin
 1. Create a `BackrestVolSyncOperatorConfig` (example: `charts/backrest-volsync-operator/examples/operatorconfig.yaml`).
 2. Set `spec.bindingGeneration.policy` to `Annotated` or `All`.
 3. If using `Annotated`, add annotation `backrest.garethgeorge.com/binding="true"` to eligible VolSync objects.
+
+A source and destination can share a namespace and name. For example, `demo` produces independent bindings named `bvsb-rs-demo` and `bvsb-rd-demo` when both kinds are eligible. If two objects of the same kind map to the same generated name (for example, `db.prod` and `db-prod`), the first owner keeps the binding. Create a manual binding with a distinct name for the object reporting `BindingNameConflict`.
+
+## Access to credentials
+
+The operator reads repository and authentication Secrets in the binding's namespace and sends credentials to the configured Backrest URL. Restrict permission to edit bindings, operator configuration and eligible VolSync objects to trusted users. Set `spec.repo.envAllowlist` to a nonempty list to limit which extra Secret keys are forwarded. With an empty list, the operator forwards every key outside the `RESTIC_` prefix.
 
 ## Screenshots
 
