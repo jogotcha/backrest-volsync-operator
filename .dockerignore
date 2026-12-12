@@ -1,17 +1,13 @@
-.git
-.github
-.vscode
-*.md
-
-# Local build outputs
-bin/
-out/
-dist/
-
-# Kubernetes manifests are not needed for building the binary
-config/
-
-# OS/editor noise
-Thumbs.db
-Desktop.ini
-
+# Only send module metadata and manager sources to the Go build stage.
+**
+!go.mod
+!go.sum
+!api/
+!api/**
+!cmd/
+!cmd/**
+!controllers/
+!controllers/**
+!pkg/
+!pkg/**
+**/*_test.go

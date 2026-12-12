@@ -55,6 +55,10 @@ func LoadOperatorConfig(ctx context.Context, c client.Client, nn types.Namespace
 		return OperatorConfigSnapshot{}, err
 	}
 
+	return operatorConfigSnapshot(&cfg)
+}
+
+func operatorConfigSnapshot(cfg *v1alpha1.BackrestVolSyncOperatorConfig) (OperatorConfigSnapshot, error) {
 	snap := OperatorConfigSnapshot{Found: true}
 	snap.Paused = cfg.Spec.Paused
 

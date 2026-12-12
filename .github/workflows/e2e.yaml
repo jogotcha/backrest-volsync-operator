@@ -78,7 +78,7 @@ jobs:
 
           kubectl -n "$OP_NS" rollout status deploy/backrest-volsync-operator --timeout=180s
 
-      - name: Create ReplicationSource (no repository)
+      - name: Create same-named VolSync source and destination
         shell: bash
         run: |
           set -euo pipefail
@@ -92,40 +92,26 @@ jobs:
             name: demo
             namespace: workload
           spec: {}
+          ---
+          apiVersion: volsync.backube/v1alpha1
+          kind: ReplicationDestination
+          metadata:
+            name: demo
+            namespace: workload
+          spec: {}
           YAML
 
-      - name: Assert binding created
+      - name: Assert both bindings report a missing repository
         shell: bash
         run: |
           set -euo pipefail
 
-          for i in {1..60}; do
-            if kubectl -n workload get backrestvolsyncbinding bvsb-rs-demo >/dev/null 2>&1; then
-              exit 0
-            fi
-            sleep 2
+          for binding in bvsb-rs-demo bvsb-rd-demo; do
+            kubectl -n workload wait --for=create "backrestvolsyncbinding/$binding" --timeout=120s
+            kubectl -n workload wait \
+              --for='jsonpath={.status.conditions[?(@.type=="Ready")].reason}=VolSyncMissingRepository' \
+              "backrestvolsyncbinding/$binding" --timeout=120s
           done
-
-          echo "BackrestVolSyncBinding was not created"
-          kubectl -n workload get backrestvolsyncbinding -o yaml || true
-          exit 1
-
-      - name: Assert binding status reason
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          for i in {1..60}; do
-            reason=$(kubectl -n workload get backrestvolsyncbinding bvsb-rs-demo -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}' || true)
-            if [[ "$reason" == "VolSyncMissingRepository" ]]; then
-              exit 0
-            fi
-            sleep 2
-          done
-
-          echo "Expected Ready.reason=VolSyncMissingRepository"
-          kubectl -n workload get backrestvolsyncbinding bvsb-rs-demo -o yaml || true
-          exit 1
 
       - name: Diagnostics
         if: failure()
@@ -138,4 +124,4 @@ jobs:
           echo "--- operator logs ---"
           kubectl -n "$OP_NS" logs deploy/backrest-volsync-operator --all-containers=true --tail=200 || true
           echo "--- workload binding ---"
-          kubectl -n workload get backrestvolsyncbinding bvsb-rs-demo -o yaml || true
+          kubectl -n workload get backrestvolsyncbinding -o yaml || true
