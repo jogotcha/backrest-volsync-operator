@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.3](https://github.com/jogotcha/backrest-volsync-operator/compare/v0.3.2...v0.3.3) (2027-01-01)
+
+
+### Bug Fixes
+
+* **deps:** update k8s.io/utils digest to df350c7 ([06279b8](https://github.com/jogotcha/backrest-volsync-operator/commit/06279b8dca59b0d0038cd68c420d537ffee96b3f))
+* prevent duplicate snapshot tasks and reconcile VolSync bindings independently ([#145](https://github.com/jogotcha/backrest-volsync-operator/issues/145)) ([8222096](https://github.com/jogotcha/backrest-volsync-operator/commit/82220963c3082526b9c736e44bbe3830de22718e))
+
 ## [0.3.2](https://github.com/jogotcha/backrest-volsync-operator/compare/v0.3.1...v0.3.2) (2026-12-12)
 
 
