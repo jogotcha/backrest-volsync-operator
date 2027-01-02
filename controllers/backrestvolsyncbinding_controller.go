@@ -358,7 +358,7 @@ func (r *BackrestVolSyncBindingReconciler) SetupWithManager(mgr ctrl.Manager) er
 			}
 			return r.bindingRequests(ctx)
 		})).
-		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		WatchesMetadata(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 			return r.bindingRequests(ctx, client.InNamespace(obj.GetNamespace()), client.MatchingFields{indexRepositorySecret: obj.GetName()})
 		})).
 		Watches(newVolSyncObject("ReplicationSource"), enqueueVolSync).
